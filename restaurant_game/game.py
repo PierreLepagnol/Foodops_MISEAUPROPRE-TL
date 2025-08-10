@@ -27,6 +27,11 @@ class Game:
         self.nb_turns = nb_turns
         self.players: List[Player] = []
         self.current_turn: int = 0
+        # État interne persistant par restaurant (évite de toucher Restaurant pour l’instant)
+        self._menus = {}                 # Restaurant -> List[SimpleRecipe]
+        self._staff_counts = {}          # Restaurant -> {StaffRole: int}
+        self._price_multiplier = {}      # Restaurant -> float
+
 
     # ---------- Installation ----------
     def setup(self) -> None:
@@ -49,6 +54,10 @@ class Game:
             print()
             print(resto.opening_balance_str())
             self.players.append(Player(name=f"J{i+1}", restaurant=resto))
+                        # État initial par resto
+            self._menus[resto] = get_default_menu(rtype)[:]  # copie du menu par défaut
+            self._staff_counts[resto] = {StaffRole.CREW: 0, StaffRole.COOK: 0, StaffRole.MANAGER: 0}
+            self._price_multiplier[resto] = 1.0
 
     # ---------- Boucle ----------
     def play(self) -> None:
@@ -130,23 +139,131 @@ class Game:
         print(f"  → Prix x {v:.2f}")
 
     # ---------- Résolution (placeholder stable) ----------
-    def resolve_turn(self, decisions: List[Tuple[Player, TurnDecisions]]) -> None:
-        print("\n— Résultats du tour — (V1: prochain bloc)")
+        def resolve_turn(self, decisions: List[Tuple[Player, TurnDecisions]]) -> None:
+            """
+            Moteur de résultats mensuels — V1.1 (simple & crédible)
+            -------------------------------------------------------
+            Hypothèses clés (documentées dans le code) :
+            - CAPACITÉ MENSUELLE = capacité du local (couverts/service) * 30 jours.
+              (On raffinera plus tard avec jours d’ouverture / équipes.)
+            - DEMANDE = base_par_type * visibilité_local * notoriété * effet_prix * aléa
+              avec élasticités par type (fast-food plus sensible au prix en volume).
+            - PRIX MOYEN = moyenne du menu * multiplicateur saisi par le joueur.
+            - CA = ventes * prix_moyen
+            - COÛTS VARIABLES (V1.1) = **achats du mois** saisis par le joueur (compta de caisse).
+              👉 Simple pour démarrer. Plus tard : passage en stock + COGS à partir des recettes.
+            - MASSE SALARIALE = effectifs cumulés * heures mensuelles * coût horaire
+              (les embauches s’ajoutent au cumul et coûtent dès ce mois).
+            - CHARGES FIXES = loyer + autres overheads
+            - CASH = funds += CA − achats − masse_salariale − charges_fixes
+            - NOTORIÉTÉ = petit ajustement selon le taux d’utilisation (remplissage).
+            """
+
+        # Paramétrage “méta” (facile à bouger ensuite)
+        BASE_DEMAND = {  # volumes “au prix de référence” et notoriété 1.0, visib 1.0
+            RestaurantType.FAST_FOOD: 1200,
+            RestaurantType.BISTRO:     800,
+            RestaurantType.GASTRO:     400,
+        }
+        ELASTICITY = {  # élasticité-prix en volume (négative)
+            RestaurantType.FAST_FOOD: -1.0,
+            RestaurantType.BISTRO:    -0.8,
+            RestaurantType.GASTRO:    -0.6,
+        }
+        HOURS_PER_EMP = {  # heures mois (ordre de grandeur)
+            StaffRole.CREW: 140,
+            StaffRole.COOK: 150,
+            StaffRole.MANAGER: 160,
+        }
+
+        print("\n— Résultats du tour —")
         for p, d in decisions:
             r = p.restaurant
-            # Ici on calculera: demande, ventes, coûts variables (achats/consommés), masse salariale, loyer, autres charges, cash.
-            # Pour l’instant: simple récap pour valider le flux.
-            print(f"  {r.name}:")
-            if d.hires:
-                hires_txt = ", ".join(f"{role.value} x{n}" for role, n in d.hires.items())
-                print(f"    Embauches: {hires_txt}")
-            if d.new_recipes:
-                rec_txt = ", ".join(rec.name for rec in d.new_recipes)
-                print(f"    Nouvelles recettes: {rec_txt}")
+
+            # 0) état courant (menu, effectifs, multiplicateur)
+            menu = self._menus[r]
+            staff = self._staff_counts[r]
+            current_mult = self._price_multiplier[r]
+
+            # 1) Appliquer les décisions du mois
+            # 1.a) embauches → effectif cumulé
+            for role, n in (d.hires or {}).items():
+                staff[role] = staff.get(role, 0) + int(n)
+
+            # 1.b) nouvelles recettes (on “clone” l’objet simple pour V1)
+            for rec in (d.new_recipes or []):
+                menu.append(rec)
+
+            # 1.c) multiplicateur de prix
+            if d.price_multiplier and d.price_multiplier > 0:
+                current_mult = float(d.price_multiplier)
+                self._price_multiplier[r] = current_mult
+
+            # 1.d) achats d’ingrédients (V1.1 = dépense directe ce mois)
+            purchases_cost = 0.0
             if d.purchases:
-                pur_txt = ", ".join(f"{ing.name} x{qty:g} {ing.unit}" for ing, qty in d.purchases.items())
-                print(f"    Achats ingrédients: {pur_txt}")
-            print(f"    Multiplicateur prix: x{d.price_multiplier:.2f}")
+                for ing, qty in d.purchases.items():
+                    purchases_cost += max(0.0, qty) * ing.unit_cost
+            # NOTE: plus tard, on basculera sur une vraie gestion de stock (achats -> stock, COGS à la vente)
+
+            # 2) Calcul des prix moyens et “prix de référence”
+            base_prices = [rec.selling_price for rec in menu] or [10.0]
+            base_price_mean = mean(base_prices)                # prix moyen “catalogue”
+            sell_price_mean = base_price_mean * current_mult   # prix moyen réellement affiché
+
+            # 3) Capacité & demande
+            monthly_capacity = r.local.capacite_clients * 30  # hypothèse simple V1
+            base = BASE_DEMAND[r.type]
+            # “prix relatif” : >1 si on est plus cher que le catalogue moyen
+            price_index = sell_price_mean / max(0.01, base_price_mean)
+            # effet prix via élasticité : volume *= price_index ** elasticity
+            demand_price_effect = price_index ** ELASTICITY[r.type]
+            # visib * notoriété : multiplicateurs directs
+            visib = r.local.visibilite
+            noto = max(0.1, min(2.0, r.notoriety))
+            # aléa doux (±10%)
+            noise = random.uniform(0.9, 1.1)
+
+            # Demande mensuelle théorique
+            theoretical_demand = base * demand_price_effect * visib * noto * noise
+
+            # 4) Ventes (bornées par capacité)
+            sales = int(min(theoretical_demand, monthly_capacity))
+
+            # 5) Recettes & CA (on utilise le prix moyen)
+            revenue = sales * sell_price_mean
+
+            # 6) Coûts
+            # 6.a) Coûts variables — V1.1 = achats du mois (comptabilité de caisse)
+            cogs = purchases_cost
+
+            # 6.b) Masse salariale (effectifs cumulés)
+            payroll = 0.0
+            for role, count in staff.items():
+                hours = HOURS_PER_EMP[role] * max(0, int(count))
+                payroll += hours * STAFF_HOURLY_COST[role]
+
+            # 6.c) Charges fixes
+            fixed_costs = r.rent + sum(v for v in r.overheads.values())
+
+            # 7) Cash update
+            profit = revenue - cogs - payroll - fixed_costs
+            r.funds += profit
+
+            # 8) Ajustement de notoriété (retour simple sur remplissage)
+            utilisation = 0.0 if monthly_capacity == 0 else sales / monthly_capacity
+            r.notoriety = max(0.1, min(2.0, r.notoriety + 0.12 * (utilisation - 0.5)))
+
+            # 9) Affichage résultat (lisible, compact)
+            def eur(x: float) -> str:
+                return f"{x:,.0f} €".replace(",", " ")
+
+            print(f"  {r.name} — {r.type.value}")
+            print(f"    Prix moyen: {sell_price_mean:.2f} €  |  Multipl.: x{current_mult:.2f}")
+            print(f"    Demande théorique: {theoretical_demand:,.0f}  |  Ventes: {sales}/{monthly_capacity}")
+            print(f"    CA: {eur(revenue)}  |  Achats (V1.1): {eur(cogs)}  |  Masse salariale: {eur(payroll)}  |  Fixes: {eur(fixed_costs)}")
+            print(f"    Résultat: {eur(profit)}  |  Trésorerie: {eur(r.funds)}  |  Notoriété: {r.notoriety:.2f}")
+
 
     # ---------- Aides saisie ----------
     def _ask_int(self, prompt: str, lo: int, hi: int) -> int:
